@@ -2,6 +2,7 @@ package models.storage;
 
 import static org.junit.jupiter.api.Assertions.assertEquals;
 import static org.junit.jupiter.api.Assertions.assertFalse;
+import static org.junit.jupiter.api.Assertions.assertNull;
 import static org.junit.jupiter.api.Assertions.assertThrows;
 import static org.junit.jupiter.api.Assertions.assertTrue;
 
@@ -19,6 +20,7 @@ import java.util.concurrent.Future;
 import java.util.concurrent.TimeUnit;
 import java.util.concurrent.TimeoutException;
 import java.util.concurrent.atomic.AtomicBoolean;
+import java.util.concurrent.atomic.AtomicReference;
 
 import org.junit.jupiter.api.BeforeEach;
 import org.junit.jupiter.api.DisplayName;
@@ -676,6 +678,136 @@ class DefaultDocumentRepositoryTest {
         assertThrows(NullPointerException.class, () -> repository.removeRepositoryListener(null));
         assertThrows(NullPointerException.class, () -> repository.loadPersisted(null, CancellationToken.NONE));
         assertThrows(NullPointerException.class, () -> repository.loadPersisted(ProgressListener.NONE, null));
+    }
+
+    /**
+     * A-46: a persisted title that is not loaded yet still counts as taken (D2) [unit].
+     *
+     * <p>Arrange: store has "A" and "Notes" (v1); the progress listener acts at (1, 2), before
+     * "Notes" is loaded.</p>
+     * <p>Act: loadPersisted; the listener calls containsTitle("Notes") and add(Notes v2, false).</p>
+     * <p>Assert: containsTitle is true; add throws DuplicateTitleException; after the load "Notes"
+     * is v1 in memory and in the store.</p>
+     */
+    @Test
+    @DisplayName("A-46 pending persisted title counts as taken (D2)")
+    void containsTitle_persistedTitleNotYetLoaded_returnsTrueAndAddWithoutReplaceFails()
+            throws DocumentStorageException {
+        // Arrange
+        Document persisted = new Document("Notes", "saved in a previous run", Instant.parse("2026-01-01T00:00:00Z"));
+        store.putDirectly(TestDocuments.document("A"));
+        store.putDirectly(persisted);
+        Document userVersion = TestDocuments.document("Notes", "new import with the same title");
+        AtomicBoolean containedDuringLoad = new AtomicBoolean();
+        AtomicReference<Exception> addFailure = new AtomicReference<>();
+        // at (1, 2) "A" is done but "Notes" is not loaded yet, this is the moment the bug happened
+        ProgressListener importDuringLoad = (completed, total) -> {
+            if (completed == 1) {
+                containedDuringLoad.set(repository.containsTitle("Notes"));
+                try {
+                    repository.add(userVersion, false);
+                } catch (DuplicateTitleException | DocumentStorageException failure) {
+                    addFailure.set(failure);
+                }
+            }
+        };
+
+        // Act
+        repository.loadPersisted(importDuringLoad, CancellationToken.NONE);
+
+        // Assert
+        assertTrue(containedDuringLoad.get(), "a title waiting to be loaded must count as taken");
+        assertTrue(addFailure.get() instanceof DuplicateTitleException,
+                "add without replace must be rejected, got: " + addFailure.get());
+        assertEquals(persisted, repository.findByTitle("Notes").orElseThrow());
+        assertEquals(persisted, store.stored("Notes").orElseThrow());
+    }
+
+    /**
+     * A-47: confirmed overwrite of a pending title wins over the load (D2) [unit].
+     *
+     * <p>Arrange: same setup as A-46.</p>
+     * <p>Act: loadPersisted; the listener calls add(Notes v2, true).</p>
+     * <p>Assert: add returns Optional.empty(); after the load "Notes" is v2 in memory and in the
+     * store; skippedCount is 1.</p>
+     */
+    @Test
+    @DisplayName("A-47 confirmed overwrite of a pending title wins over the load (D2)")
+    void add_replaceConfirmedForPendingTitle_overwritesAndLoadSkipsIt() throws DocumentStorageException {
+        // Arrange
+        store.putDirectly(TestDocuments.document("A"));
+        store.putDirectly(new Document("Notes", "saved in a previous run", Instant.parse("2026-01-01T00:00:00Z")));
+        Document userVersion = TestDocuments.document("Notes", "new import with the same title");
+        AtomicReference<Optional<Document>> addResult = new AtomicReference<>();
+        AtomicReference<Exception> addFailure = new AtomicReference<>();
+        // the user saw "overwrite?" and said yes
+        ProgressListener overwriteDuringLoad = (completed, total) -> {
+            if (completed == 1) {
+                try {
+                    addResult.set(repository.add(userVersion, true));
+                } catch (DuplicateTitleException | DocumentStorageException failure) {
+                    addFailure.set(failure);
+                }
+            }
+        };
+
+        // Act
+        LoadSummary summary = repository.loadPersisted(overwriteDuringLoad, CancellationToken.NONE);
+
+        // Assert
+        assertNull(addFailure.get(), "add with replace must succeed");
+        // the old version was only on disk, so there was no previous in-memory document
+        assertEquals(Optional.empty(), addResult.get());
+        assertEquals(userVersion, repository.findByTitle("Notes").orElseThrow());
+        assertEquals(userVersion, store.stored("Notes").orElseThrow());
+        assertEquals(1, summary.skippedCount());
+        assertEquals(1, summary.loadedCount());
+    }
+
+    /**
+     * A-48: no titles stay pending after the load ends [unit].
+     *
+     * <p>(a) Arrange: store has "A" and a corrupt "B" (failLoad). Act: loadPersisted.
+     * Assert: containsTitle("B") is false.</p>
+     * <p>(b) Arrange: store has "A", "B", "C"; the token is cancelled after the first entry.
+     * Act: loadPersisted. Assert: OperationCancelledException; containsTitle is false for "B" and "C".</p>
+     */
+    @Test
+    @DisplayName("A-48 no titles stay pending after completion or cancellation")
+    void loadPersisted_afterCompletionOrCancellation_leavesNoTitlesPending() throws DocumentStorageException {
+        // (a) Arrange: a corrupt entry ends up as a problem, it must not stay blocked
+        store.putDirectly(TestDocuments.document("A"));
+        store.putDirectly(TestDocuments.document("B"));
+        store.failLoad("B", new DocumentStorageException(
+                "Could not load the document \"B\": the stored copy is corrupt (expected 9 bytes but found 3)."));
+
+        // (a) Act
+        LoadSummary summary = repository.loadPersisted(ProgressListener.NONE, CancellationToken.NONE);
+
+        // (a) Assert
+        assertEquals(1, summary.problems().size());
+        assertFalse(repository.containsTitle("B"), "a corrupt entry must not stay pending");
+
+        // (b) Arrange: a fresh repository, cancelled after the first entry
+        FakeDocumentStore cancelStore = new FakeDocumentStore();
+        cancelStore.putDirectly(TestDocuments.document("A"));
+        cancelStore.putDirectly(TestDocuments.document("B"));
+        cancelStore.putDirectly(TestDocuments.document("C"));
+        DefaultDocumentRepository cancelRepository = new DefaultDocumentRepository(cancelStore);
+        SimpleCancellationToken token = new SimpleCancellationToken();
+        ProgressListener cancelAfterFirst = (completed, total) -> {
+            if (completed == 1) {
+                token.cancel();
+            }
+        };
+
+        // (b) Act
+        assertThrows(OperationCancelledException.class, () -> cancelRepository.loadPersisted(cancelAfterFirst, token));
+
+        // (b) Assert: the finally block must have cleared the titles we never got to
+        assertTrue(cancelRepository.containsTitle("A"));
+        assertFalse(cancelRepository.containsTitle("B"), "\"B\" must not stay pending after cancel");
+        assertFalse(cancelRepository.containsTitle("C"), "\"C\" must not stay pending after cancel");
     }
 
     /**
